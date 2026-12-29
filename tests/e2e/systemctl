@@ -1,0 +1,42 @@
+#!/bin/sh
+# Stand-in for systemd inside a test container. Runs panel units from their unit files.
+[ "$1" = daemon-reload ] || [ "$1" = enable ] && exit 0
+action=$1
+[ "$2" = --quiet ] && shift
+unit=${2%.service}
+alive() { [ -f "/run/e2e-$unit.pid" ] && kill -0 "$(cat "/run/e2e-$unit.pid")" 2>/dev/null; }
+case "$unit" in
+    nginx)
+        [ "$action" = is-active ] && { [ -s /run/nginx.pid ] && kill -0 "$(cat /run/nginx.pid)"; exit $?; }
+        if [ -s /run/nginx.pid ] && kill -0 "$(cat /run/nginx.pid)" 2>/dev/null; then nginx -s reload; else nginx; fi
+        sleep 1 ;;
+    php*fpm)
+        [ "$action" = is-active ] && { alive; exit $?; }
+        if alive; then kill -USR2 "$(cat "/run/e2e-$unit.pid")"; else
+            mkdir -p /run/php /run/php-fpm
+            bin=$(command -v php-fpm8.3 || command -v php-fpm)
+            setsid "$bin" -F >/var/log/e2e-php.log 2>&1 &
+            echo $! >"/run/e2e-$unit.pid"
+        fi
+        sleep 1 ;;
+    mariadb)
+        alive && exit 0
+        mkdir -p /run/mysqld /run/mariadb && chown mysql:mysql /run/mysqld /run/mariadb
+        [ -d /var/lib/mysql/mysql ] || mariadb-install-db --user=mysql >/dev/null 2>&1
+        setsid mariadbd-safe >/var/log/e2e-db.log 2>&1 &
+        echo $! >"/run/e2e-$unit.pid"
+        for _ in $(seq 60); do mariadb -e 'select 1' >/dev/null 2>&1 && break; sleep 1; done ;;
+    cron|crond) exit 0 ;;
+    panelyn*)
+        alive && exit 0
+        file=/etc/systemd/system/$unit.service
+        cmd=$(sed -n 's/^ExecStart=//p' "$file"); user=$(sed -n 's/^User=//p' "$file")
+        [ "$unit" = panelyn ] && cmd="$cmd --insecure-cookie"
+        if [ -n "$user" ]; then
+            setsid setpriv --reuid="$user" --regid="$(id -g "$user")" --clear-groups $cmd >"/var/log/e2e-$unit.log" 2>&1 &
+        else
+            setsid $cmd >"/var/log/e2e-$unit.log" 2>&1 &
+        fi
+        echo $! >"/run/e2e-$unit.pid"
+        sleep 1 ;;
+esac
